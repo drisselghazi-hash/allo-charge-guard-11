@@ -53,10 +53,9 @@ class GuardService : Service(), SensorEventListener {
         // حساسية اللمس/الرفع: كلما صغر الرقم زادت الحساسية (م/ث²)
         private const val MOTION_THRESHOLD = 0.6f
 
-        private val WAKE_WORDS = setOf("allo", "alo", "hallo", "ألو", "آلو", "الو", "ألّو")
-
         @Volatile var running = false
         @Volatile var ringing = false
+        @Volatile var voiceStopOk = false
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -68,6 +67,8 @@ class GuardService : Service(), SensorEventListener {
     private var charging = false
     private var armedAt = Long.MAX_VALUE
     private var lastMag = 0f
+    private var ringByVoice = false
+    private var pulseSilent = false
     private val mutedStreams = mutableListOf<Int>()
 
     private val powerReceiver = object : BroadcastReceiver() {
@@ -82,9 +83,28 @@ class GuardService : Service(), SensorEventListener {
                     charging = false
                     armedAt = Long.MAX_VALUE
                     // سحب الشاحن بعد التفعيل = محاولة أخذ الهاتف
-                    if (wasArmed && !ringing) startAlarm("تم سحب الشاحن من الهاتف")
+                    if (wasArmed && !ringing) startAlarm("تم سحب الشاحن من الهاتف", false)
                 }
             }
+        }
+    }
+
+    // يقطع الرنين ثانيتين ونصفاً كل بضع ثوانٍ ليسمع الميكروفون كلمة Stop
+    private val pulseRunnable = object : Runnable {
+        override fun run() {
+            if (!ringing) return
+            val p = player ?: return
+            try {
+                if (pulseSilent) {
+                    p.start()
+                    pulseSilent = false
+                    main.postDelayed(this, 3000)
+                } else {
+                    p.pause()
+                    pulseSilent = true
+                    main.postDelayed(this, 2500)
+                }
+            } catch (_: Exception) {}
         }
     }
 
@@ -138,7 +158,7 @@ class GuardService : Service(), SensorEventListener {
     }
 
     private fun shutdown() {
-        stopAlarm(restartListening = false)
+        stopAlarm()
         running = false
         main.removeCallbacksAndMessages(null)
         recognizer?.destroy()
@@ -161,6 +181,8 @@ class GuardService : Service(), SensorEventListener {
             try { unregisterReceiver(powerReceiver) } catch (_: Exception) {}
             wakeLock?.let { if (it.isHeld) it.release() }
         }
+        ringing = false
+        voiceStopOk = false
         restoreSound()
         player?.release()
         super.onDestroy()
@@ -193,19 +215,20 @@ class GuardService : Service(), SensorEventListener {
         mutedStreams.clear()
     }
 
-    // ---------- الميزة 1: كلمة allo ----------
+    // ---------- الميزة 1: الكلمات الصوتية ----------
 
     private fun startListening() {
-        if (!running || ringing) return
+        if (!running) return
         if (!SpeechRecognizer.isRecognitionAvailable(this)) return
         recognizer?.destroy()
         recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
             setRecognitionListener(object : RecognitionListener {
                 override fun onResults(results: Bundle?) {
-                    if (!checkWakeWord(results)) restartListening(300)
+                    handleSpeech(results)
+                    restartListening(300)
                 }
                 override fun onPartialResults(partialResults: Bundle?) {
-                    checkWakeWord(partialResults)
+                    handleSpeech(partialResults)
                 }
                 override fun onError(error: Int) {
                     restartListening(1000)
@@ -230,14 +253,20 @@ class GuardService : Service(), SensorEventListener {
         main.postDelayed({ startListening() }, delayMs)
     }
 
-    private fun checkWakeWord(bundle: Bundle?): Boolean {
-        if (ringing) return true
+    private fun canVoiceStop(): Boolean =
+        GuardSettings.stopEnabled(this) && (ringByVoice || GuardSettings.stopForTheft(this))
+
+    private fun handleSpeech(bundle: Bundle?) {
         val list = bundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
-        val hit = list.any { phrase ->
-            phrase.lowercase().split(Regex("[\\s,.!؟?]+")).any { it in WAKE_WORDS }
+        if (list.isEmpty()) return
+        val tokens = list.flatMap { GuardSettings.tokens(it) }.toSet()
+
+        if (ringing) {
+            if (canVoiceStop() && tokens.any { it in GuardSettings.stopWords }) stopAlarm()
+            return
         }
-        if (hit) startAlarm("تم سماع كلمة allo")
-        return hit
+        val wake = GuardSettings.activeWords(this)
+        if (tokens.any { it in wake }) startAlarm("تم سماع كلمة النداء", true)
     }
 
     // ---------- الميزة 2: الشحن + اللمس/الرفع ----------
@@ -255,7 +284,7 @@ class GuardService : Service(), SensorEventListener {
         val x = event.values[0]; val y = event.values[1]; val z = event.values[2]
         val mag = sqrt(x * x + y * y + z * z)
         if (lastMag != 0f && isArmed() && !ringing && abs(mag - lastMag) > MOTION_THRESHOLD) {
-            startAlarm("تم لمس أو رفع الهاتف أثناء الشحن")
+            startAlarm("تم لمس أو رفع الهاتف أثناء الشحن", false)
         }
         lastMag = mag
     }
@@ -264,11 +293,12 @@ class GuardService : Service(), SensorEventListener {
 
     // ---------- الرنين ----------
 
-    private fun startAlarm(reason: String) {
+    private fun startAlarm(reason: String, byVoice: Boolean) {
         if (ringing) return
         ringing = true
-        recognizer?.destroy()
-        recognizer = null
+        ringByVoice = byVoice
+        voiceStopOk = canVoiceStop()
+        pulseSilent = false
 
         try {
             val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -293,6 +323,7 @@ class GuardService : Service(), SensorEventListener {
         } catch (_: Exception) {}
 
         vibrate(true)
+        if (voiceStopOk) main.postDelayed(pulseRunnable, 3000)
 
         val open = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -301,10 +332,11 @@ class GuardService : Service(), SensorEventListener {
         val pi = PendingIntent.getActivity(
             this, 10, open, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val hint = if (voiceStopOk) "قل Stop أو اضغط للتحقق" else "اضغط للتحقق بالوجه أو البصمة"
         val n = NotificationCompat.Builder(this, CH_ALARM)
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
             .setContentTitle("🚨 الرنين شغّال")
-            .setContentText("$reason — اضغط للتحقق بالوجه أو البصمة")
+            .setContentText("$reason — $hint")
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setOngoing(true)
@@ -316,15 +348,16 @@ class GuardService : Service(), SensorEventListener {
         try { startActivity(open) } catch (_: Exception) {}
     }
 
-    private fun stopAlarm(restartListening: Boolean = true) {
+    private fun stopAlarm() {
+        main.removeCallbacks(pulseRunnable)
         player?.let { try { it.stop() } catch (_: Exception) {}; it.release() }
         player = null
         vibrate(false)
         (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(ID_ALARM)
         ringing = false
+        voiceStopOk = false
         // إعادة تسليح الحماية بعد فترة قصيرة
         if (charging) armedAt = System.currentTimeMillis() + ARM_DELAY_MS
-        if (restartListening && running) restartListening(500)
     }
 
     @Suppress("DEPRECATION")
@@ -361,7 +394,7 @@ class GuardService : Service(), SensorEventListener {
         return NotificationCompat.Builder(this, CH_SERVICE)
             .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
             .setContentTitle("Simple Guard يعمل")
-            .setContentText("يستمع لكلمة allo ويحرس الهاتف أثناء الشحن")
+            .setContentText("يستمع لكلماتك ويحرس الهاتف أثناء الشحن")
             .setOngoing(true)
             .setContentIntent(pi)
             .build()
