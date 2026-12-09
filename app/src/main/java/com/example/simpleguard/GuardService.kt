@@ -68,6 +68,7 @@ class GuardService : Service(), SensorEventListener {
     private var charging = false
     private var armedAt = Long.MAX_VALUE
     private var lastMag = 0f
+    private val mutedStreams = mutableListOf<Int>()
 
     private val powerReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -132,6 +133,7 @@ class GuardService : Service(), SensorEventListener {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
         }
 
+        muteBeeps()
         startListening()
     }
 
@@ -143,6 +145,7 @@ class GuardService : Service(), SensorEventListener {
         recognizer = null
         sensorManager.unregisterListener(this)
         try { unregisterReceiver(powerReceiver) } catch (_: Exception) {}
+        restoreSound()
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -158,8 +161,36 @@ class GuardService : Service(), SensorEventListener {
             try { unregisterReceiver(powerReceiver) } catch (_: Exception) {}
             wakeLock?.let { if (it.isHeld) it.release() }
         }
+        restoreSound()
         player?.release()
         super.onDestroy()
+    }
+
+    // ---------- كتم صوت بدء/انتهاء الاستماع ----------
+
+    private fun muteBeeps() {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val streams = intArrayOf(
+            AudioManager.STREAM_MUSIC,
+            AudioManager.STREAM_NOTIFICATION,
+            AudioManager.STREAM_SYSTEM
+        )
+        for (s in streams) {
+            try {
+                if (!am.isStreamMute(s)) {
+                    am.adjustStreamVolume(s, AudioManager.ADJUST_MUTE, 0)
+                    mutedStreams.add(s)
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun restoreSound() {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        for (s in mutedStreams) {
+            try { am.adjustStreamVolume(s, AudioManager.ADJUST_UNMUTE, 0) } catch (_: Exception) {}
+        }
+        mutedStreams.clear()
     }
 
     // ---------- الميزة 1: كلمة allo ----------
